@@ -19,3 +19,11 @@ W [wydaniach](https://github.com/mederak/Sonora-releases/releases) szukaj pliku 
 | Android 9 lub nowszy na ARM64 i x86-64 | `-Android.apk` |
 
 Plik `Sonora-aktualizacje.json` zawiera podpisaną listę wersji, którą odczytuje aplikacja. Wydanie startowe zawiera wyłącznie tę listę. Instalatory pojawią się wraz z kolejnymi wersjami. Archiwa **Source code** dotyczą samego repozytorium wydań.
+
+## Publikacja dla osób z prawem zapisu
+
+1. Przygotuj i przetestuj instalator. W katalogu projektu aplikacji wykonaj `npm run release:stage -- windows`, `npm run release:stage -- mac` lub `npm run release:stage -- android`. Polecenie tworzy szkic wydania. Zapisz wyświetloną wersję i sumę SHA-256.
+2. Otwórz [Publikuj aktualizację Sonory](https://github.com/mederak/Sonora-releases/actions/workflows/publish-update.yml) i wybierz **Run workflow** z gałęzi `main`. Domyślny tryb `check` sprawdza konfigurację bez podpisywania i bez publikacji.
+3. Aby opublikować szkic, wybierz `publish`, wskaż system i wpisz wersję, SHA-256 oraz krótki publiczny opis zmian. Po uruchomieniu poczekaj na potwierdzenie pobrania. Każdy system publikuj osobno. Nie publikuj szkicu ręcznie.
+
+Kod w tym repozytorium służy do sprawdzania i publikowania wydań. W polach procedury oraz w zgłoszeniach nie umieszczaj kluczy, tokenów ani prywatnych danych.

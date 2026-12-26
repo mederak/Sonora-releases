@@ -1,0 +1,147 @@
+name: Publikuj aktualizację Sonory
+run-name: "Sonora · ${{ inputs.mode }} · ${{ inputs.platform }} · ${{ github.actor }}"
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check sprawdza konfigurację. publish publikuje przygotowane wydanie."
+        required: true
+        default: check
+        type: choice
+        options: [check, publish]
+      platform:
+        description: System przy publikacji
+        default: windows
+        required: true
+        type: choice
+        options: [windows, android, mac]
+      version:
+        description: Numer wersji x.y.z (tylko publish)
+        type: string
+      sha256:
+        description: SHA-256 z polecenia npm run release:stage (tylko publish)
+        type: string
+      notes:
+        description: Publiczny opis zmian do 500 znaków (tylko publish)
+        type: string
+
+# Serialize updates to the common list across all three platforms.
+concurrency:
+  group: sonora-releases
+  cancel-in-progress: false
+
+permissions: {}
+env:
+  PLATFORM: ${{ inputs.platform }}
+  VERSION: ${{ inputs.version }}
+  EXPECTED_SHA256: ${{ inputs.sha256 }}
+  NOTES: ${{ inputs.notes }}
+
+jobs:
+  validate:
+    name: Sprawdzenie kanału i instalatora
+    if: >-
+      github.repository == 'mederak/Sonora-releases' && github.ref == 'refs/heads/main' &&
+      github.ref_type == 'branch' && (inputs.mode == 'check' || inputs.mode == 'publish')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # Listing release drafts requires push access.
+    outputs:
+      android_code: ${{ steps.apk.outputs.code }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Sprawdź dostęp i odczytaj podpisaną listę bez logowania
+        if: inputs.mode == 'check'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/publish-update.mjs preflight
+      - name: Sprawdź dostępność narzędzi do weryfikacji pakietów
+        if: inputs.mode == 'check'
+        run: |
+          set -euo pipefail
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$tools/apksigner" version
+          "$tools/aapt" version
+          "$(command -v 7z)" i > "$RUNNER_TEMP/formats"
+          grep -i 'Dmg' "$RUNNER_TEMP/formats"
+          grep -i 'HFS' "$RUNNER_TEMP/formats"
+      - name: Pobierz szkic i porównaj SHA-256
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/publish-update.mjs collect
+      - name: Zweryfikuj podpis i metadane APK
+        id: apk
+        if: inputs.mode == 'publish' && inputs.platform == 'android'
+        run: |
+          set -euo pipefail
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          apk="Sonora-$VERSION-Android.apk"
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          python3 -I - <<'PY'
+          import os, pathlib, re
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          certs = (root / "certs").read_text()
+          fingerprints = re.findall(r"^(?:Signer #\d+|V[\d.]+ Signer): certificate SHA-256 digest: ([a-f0-9]+)$", certs, re.M | re.I)
+          if {s.lower() for s in fingerprints} != {"16950e62982fc90ef166c394ca115f8267b953e28c2495bf821729e7a4223a02"}:
+              raise SystemExit("Niezgodny certyfikat APK.")
+          data = (root / "badging").read_text()
+          app = re.match(r"package: name='pl\.mederak\.sonora' versionCode='([0-9]+)' versionName='([^']+)'", data)
+          if not app or app[2] != os.environ["VERSION"] or re.search("^application-debuggable", data, re.M):
+              raise SystemExit("Niepoprawny pakiet, wersja lub wariant APK.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("code=" + str(int(app[1])), file=out)
+          PY
+      - name: Sprawdź identyfikator i wersję aplikacji w DMG
+        if: inputs.mode == 'publish' && inputs.platform == 'mac'
+        run: |
+          set -euo pipefail
+          dmg="Sonora-$VERSION-macOS-arm64.dmg"
+          "$(command -v 7z)" x -so -sns- "$dmg" 'Sonora/Sonora.app/Contents/Info.plist' | python3 -I -c '
+          import os, plistlib, sys
+          info = plistlib.loads(sys.stdin.buffer.read(65537))
+          if (info["CFBundleIdentifier"] != "pl.mederak.sonora" or
+                  info["CFBundleShortVersionString"] != os.environ["VERSION"] or
+                  info["CFBundleVersion"] != os.environ["VERSION"]):
+              sys.exit("Nieprawidłowy identyfikator lub wersja w DMG.")
+          '
+
+  publish:
+    name: Kontrola klucza lub publikacja
+    needs: validate
+    if: >-
+      github.repository == 'mederak/Sonora-releases' && github.ref == 'refs/heads/main' &&
+      github.ref_type == 'branch' && needs.validate.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: sonora-releases
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Porównaj klucz z kluczem publicznym bez podpisywania
+        if: inputs.mode == 'check'
+        env:
+          SONORA_FEED_KEY_PEM: ${{ secrets.SONORA_FEED_KEY_PEM }}
+        run: node tools/publish-update.mjs check
+      - name: Podpisz listę i opublikuj wydanie
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SONORA_FEED_KEY_PEM: ${{ secrets.SONORA_FEED_KEY_PEM }}
+          ANDROID_CODE: ${{ needs.validate.outputs.android_code }}
+        run: node tools/publish-update.mjs publish

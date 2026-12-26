@@ -1,0 +1,259 @@
+// The same draft is checked on a disposable runner and published on a fresh one.
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { closeSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { checkRecord, feedUrl, fileInfo, manifest, nextFeed, readFeed,
+    repository, repositoryId, signFeed, signingKey, target } from './update-feed.mjs'
+
+const sha256=bytes=>createHash('sha256').update(bytes).digest('hex')
+
+function requireValue(condition,message) {
+    if (!condition) throw Error(message)
+}
+
+function gh(...args) {
+    const env={...process.env,GH_HOST:'github.com',GH_PROMPT_DISABLED:'1'}
+    delete env.SONORA_FEED_KEY_PEM
+    delete env.SONORA_FEED_KEY
+    return execFileSync('gh',args,{encoding:'utf8',env,maxBuffer:32*1024*1024,stdio:['ignore','pipe','inherit']})
+}
+
+function api(path='') {
+    return JSON.parse(gh('api','repos/'+repository+path))
+}
+
+function releases() {
+    return JSON.parse(gh('api','repos/'+repository+'/releases?per_page=100','--paginate','--slurp')).flat()
+}
+
+function checkRepo() {
+    const info=api()
+    requireValue(info.full_name===repository && info.id===repositoryId && info.private===false &&
+        !info.archived && info.default_branch==='main','Sprawdź repozytorium wydań, widoczność i gałąź main.')
+    return info
+}
+
+export function checkAsset(assets,name,expected) {
+    const asset=assets.find(a=>a.name===name)
+    requireValue(asset?.state==='uploaded' && asset.size===expected.size &&
+        asset.digest==='sha256:'+expected.sha256,'Brak pliku lub niezgodny rozmiar albo SHA-256 w GitHub Releases: '+name)
+}
+
+function checkTag(tag) {
+    const refs=api('/git/matching-refs/tags/'+tag)
+    requireValue(!refs.some(r=>r.ref==='refs/tags/'+tag),'Istnieje już tag '+tag+'.')
+}
+
+function draft(tag) {
+    const found=releases().filter(release=>release.tag_name===tag)
+    requireValue(found.length===1 && found[0].draft && !found[0].prerelease &&
+        found[0].target_commitish==='main','Brak jednoznacznego szkicu '+tag+' dla main.')
+    return found[0]
+}
+
+function checkFormat(platform,version,path) {
+    const fd=openSync(path,'r')
+    try {
+        const marker={windows:'MZ',android:'PK\x03\x04',mac:'koly'}[platform]
+        const buffer=Buffer.alloc(marker.length)
+        const offset=platform==='mac' ? fstatSync(fd).size-512 : 0
+        requireValue(offset>=0 && readSync(fd,buffer,0,buffer.length,offset)===buffer.length &&
+            buffer.toString('latin1')===marker,'Plik nie jest instalatorem wybranej platformy.')
+        // The NSIS stub contains the UTF-16 ProductVersion set in Sonora.nsi.
+        if (platform==='windows') {
+            const header=Buffer.alloc(256*1024)
+            const end=readSync(fd,header,0,header.length,0)
+            const metadata=header.toString('utf16le',0,end)
+            requireValue(metadata.includes('Instalator Sonora\0') &&
+                metadata.match(/ProductVersion\0+([0-9.]+)\0/)?.[1]===version,
+                'Niezgodna wersja w instalatorze Windows.')
+        }
+    } finally { closeSync(fd) }
+}
+
+export async function inspect(buildInfo,path,expected) {
+    const {name,platform,version}=buildInfo
+    requireValue(basename(path)===name,'Oczekiwana nazwa instalatora: '+name)
+    const info=await fileInfo(path)
+    checkRecord(platform,{...info,version,notes:'Kontrola'})
+    checkFormat(platform,version,path)
+    if (expected!==undefined) requireValue(info.sha256===expected,'SHA-256 instalatora różni się od wskazanego przez wydawcę.')
+    return info
+}
+
+export async function stage(info) {
+    const {path,tag,name,platform,version}=info
+    const digest=await inspect(info,path)
+    requireValue(checkRepo().permissions?.push===true,'Brak prawa zapisu do '+repository+'.')
+    nextFeed((await currentFeed()).feed,platform,{version,...digest,notes:'Kontrola'})
+    checkTag(tag)
+    requireValue(!releases().some(r=>r.tag_name===tag),'Istnieje już szkic lub wydanie '+tag+'.')
+    gh('release','create',tag,path,'--repo',repository,'--draft','--target','main','--title',tag,
+        '--notes','Instalator do weryfikacji przez GitHub Actions. Pozostaw jako szkic.')
+    checkAsset(draft(tag).assets,name,digest)
+    console.log('Szkic gotowy:',tag,'\nSystem:',platform,'\nWersja:',version,'\nSHA-256:',digest.sha256)
+    console.log('Wybierz tryb publish w https://github.com/'+repository+'/actions/workflows/publish-update.yml')
+}
+
+export function candidate(info,expected,notes,release) {
+    const {assets}=release
+    requireValue(release.draft && !release.prerelease && release.tag_name===info.tag &&
+        release.target_commitish==='main' && assets.length===1,'W szkicu dla main musi być jeden instalator.')
+    const record={version:info.version,size:assets[0].size,sha256:expected,notes}
+    checkRecord(info.platform,record)
+    checkAsset(assets,info.name,record)
+    return record
+}
+
+async function collect(info,expected,notes) {
+    const {tag,name}=info
+    checkTag(tag)
+    const record=candidate(info,expected,notes,draft(tag))
+    nextFeed((await currentFeed()).feed,info.platform,record)
+    gh('release','download',tag,'--repo',repository,'--pattern',name,'--output',name)
+    const artifact=await inspect(info,name,expected)
+    requireValue(artifact.size===record.size,'Niepoprawny rozmiar pobranego pliku.')
+}
+
+async function publicResponse(address,signal) {
+    let url=new URL(address)
+    const hosts=['release-assets.githubusercontent.com','objects.githubusercontent.com','github-releases.githubusercontent.com']
+    for (let hop=0;hop<5;hop++) {
+        const release=url.hostname==='github.com' && (url.href===feedUrl || url.pathname.startsWith('/'+repository+'/releases/download/'))
+        requireValue(url.protocol==='https:' && !url.port && !url.username && !url.password && !url.hash &&
+            (release || hosts.includes(url.hostname)),'Niedozwolony adres pobierania.')
+        const response=await fetch(url,{headers:{'Cache-Control':'no-cache','Accept-Encoding':'identity'},
+            redirect:'manual',signal})
+        if (response.status===200) return response
+        await response.body?.cancel()
+        const location=response.headers.get('location')
+        requireValue(location && [301,302,303,307,308].includes(response.status),
+            'Pobieranie bez logowania nie powiodło się (HTTP '+response.status+').')
+        url=new URL(location,url)
+    }
+    throw Error('Zbyt wiele przekierowań pobierania.')
+}
+
+export async function download(url,maxSize,manifestOnly=false) {
+    // No GitHub token is sent on the public readback. Stream the installer even on small runners.
+    const response=await publicResponse(url,AbortSignal.timeout(manifestOnly?30_000:900_000))
+    requireValue(!/^(text\/html|application\/xhtml)/i.test(response.headers.get('content-type')||''),
+        'GitHub zwrócił stronę HTML zamiast pliku.')
+    const hash=createHash('sha256'), chunks=[]
+    let size=0
+    for await (const chunk of response.body) {
+        size+=chunk.length
+        requireValue(size<=maxSize,'Odpowiedź GitHub jest za duża.')
+        hash.update(chunk)
+        if (manifestOnly) chunks.push(chunk)
+    }
+    return {size,sha256:hash.digest('hex'),text:manifestOnly ? Buffer.concat(chunks).toString('utf8') : undefined}
+}
+
+async function currentFeed() {
+    // Even the first installer must extend the signed start-aktualizacji release.
+    // Deleting Latest or losing access must not silently reset the other platforms.
+    const latest=api('/releases/latest')
+    const result=await download(feedUrl,32768,true)
+    checkAsset(latest.assets,manifest,result)
+    const feed=readFeed(result.text)
+    for (const [platform,record] of Object.entries(feed.releases)) {
+        const {tag,name}=target(platform,record.version)
+        const previous=api('/releases/tags/'+tag)
+        requireValue(!previous.draft && !previous.prerelease,'Wycofane wydanie '+tag+'.')
+        checkAsset(previous.assets,name,record)
+    }
+    return {id:latest.id,digest:result.sha256,feed}
+}
+
+async function verifyPublic(info,record,signed) {
+    for (let attempt=0;;attempt++) {
+        try {
+            const result=await download(feedUrl,32768,true)
+            requireValue(result.text===signed,'GitHub nie zwraca jeszcze nowej listy wydań.')
+            readFeed(result.text)
+            break
+        } catch (error) {
+            if (attempt===4) throw error
+            await delay(5000)
+        }
+    }
+    const asset=await download(info.url,record.size)
+    requireValue(asset.size===record.size && asset.sha256===record.sha256,'Publiczny instalator nie zgadza się z oryginałem.')
+}
+
+const github={
+    currentFeed, signFeed, verifyPublic, draft, checkTag,
+    upload(info,signed) {
+        const dir=mkdtempSync(join(tmpdir(),'sonora-publish-'))
+        try {
+            const json=join(dir,manifest)
+            writeFileSync(json,signed,{flag:'wx'})
+            gh('release','upload',info.tag,json,'--repo',repository)
+        } finally { rmSync(dir,{recursive:true,force:true}) }
+    },
+    publish(id,info,notes) {
+        gh('api','repos/'+repository+'/releases/'+id,'--method','PATCH','-F','draft=false',
+            '-f','name=Sonora '+info.version+' ('+info.platform+')','-f','body='+notes,
+            '-f','tag_name='+info.tag,'-f','target_commitish=main','-F','prerelease=false','-f','make_latest=true','--silent')
+        console.log('Wydanie opublikowane. Sprawdzam pobranie bez logowania.')
+    }
+}
+
+// Validation on the first runner checked the installer against this same workflow input.
+// The fresh signing runner uses GitHub metadata without opening the unpublished installer.
+export async function publish(info,expected,notes,service=github,androidCode) {
+    service.checkTag(info.tag)
+    const staged=service.draft(info.tag)
+    const record=candidate(info,expected,notes,staged)
+    if (info.platform==='android') record.versionCode=Number(androidCode)
+    const previous=await service.currentFeed()
+    const updated=nextFeed(previous.feed,info.platform,record)
+    const signed=service.signFeed(updated)
+    service.upload(info,signed)
+    const check=await service.currentFeed()
+    requireValue(check.id===previous.id && check.digest===previous.digest,'W trakcie publikacji zmieniła się lista wersji.')
+    service.checkTag(info.tag)
+    const pending=service.draft(info.tag)
+    requireValue(pending.id===staged.id && pending.draft && !pending.prerelease && pending.target_commitish==='main' &&
+        pending.tag_name===info.tag && pending.assets.length===2,'Nieoczekiwana zawartość szkicu.')
+    checkAsset(pending.assets,info.name,record)
+    checkAsset(pending.assets,manifest,{size:Buffer.byteLength(signed),sha256:sha256(signed)})
+    service.publish(pending.id,info,notes)
+    await service.verifyPublic(info,record,signed)
+}
+
+async function main() {
+    const [action]=process.argv.slice(2)
+    const {PLATFORM:platform,VERSION:version,EXPECTED_SHA256:expected,NOTES:notes}=process.env
+    requireValue(process.env.GITHUB_REPOSITORY===repository && process.env.GITHUB_REF==='refs/heads/main' &&
+        process.env.GITHUB_EVENT_NAME==='workflow_dispatch','Wymagane ręczne uruchomienie na gałęzi main.')
+    if (action==='check') {
+        signingKey()
+        console.log('Klucz listy pasuje do klucza publicznego. Nie podpisano ani nie opublikowano plików.')
+        return
+    }
+    checkRepo()
+    if (action==='preflight') {
+        const refs=api('/git/matching-refs/tags/start-aktualizacji')
+        requireValue(refs.some(r=>r.ref==='refs/tags/start-aktualizacji'),'Brak tagu startowego.')
+        requireValue(releases().some(r=>r.tag_name==='start-aktualizacji' && !r.draft),'Brak wydania startowego.')
+        await currentFeed()
+        console.log('Repozytorium i tag startowy są dostępne. Podpis publicznej listy poprawny.')
+        return
+    }
+    const info={platform,version,...target(platform,version)}
+    requireValue(/^[a-f0-9]{64}$/.test(expected),'Podaj SHA-256 z etapu przygotowania.')
+    if (action==='collect') return collect(info,expected,notes)
+    requireValue(action==='publish','Wybierz check, collect lub publish.')
+    await publish(info,expected,notes,github,process.env.ANDROID_CODE)
+    console.log('Pobranie i SHA-256 potwierdzone:',info.url)
+}
+
+if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
+    main().catch(error=>{console.error(error.message);process.exitCode=1})
+}
