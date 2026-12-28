@@ -1,13 +1,15 @@
 // The same draft is checked on a disposable runner and published on a fresh one.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, lstatSync, closeSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { checkRecord, feedUrl, fileInfo, manifest, nextFeed, readFeed,
     repository, repositoryId, signFeed, signingKey, target } from './update-feed.mjs'
+
+import { makeDelta } from './delta.mjs'
 
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex')
 
@@ -99,11 +101,15 @@ export async function stage(info) {
     console.log('Wybierz tryb publish w https://github.com/'+repository+'/actions/workflows/publish-update.yml')
 }
 
-export function candidate(info,expected,notes,release) {
+export function candidate(info,expected,notes,release,delta) {
     const {assets}=release
     requireValue(release.draft && !release.prerelease && release.tag_name===info.tag &&
-        release.target_commitish==='main' && assets.length===1,'W szkicu dla main musi być jeden instalator.')
-    const record={version:info.version,size:assets[0].size,sha256:expected,notes}
+        release.target_commitish==='main' && assets.length===(delta?2:1),'Nieprawidłowa liczba plików w szkicu.')
+    const record={version:info.version,size:assets.find(a=>a.name===info.name)?.size,sha256:expected,notes}
+    if (delta) {
+        record.deltas=[delta]
+        checkAsset(assets,info.name+'.delta',delta)
+    }
     checkRecord(info.platform,record)
     checkAsset(assets,info.name,record)
     return record
@@ -117,6 +123,50 @@ async function collect(info,expected,notes) {
     gh('release','download',tag,'--repo',repository,'--pattern',name,'--output',name)
     const artifact=await inspect(info,name,expected)
     requireValue(artifact.size===record.size,'Niepoprawny rozmiar pobranego pliku.')
+}
+
+// Read-only mounts exist only on the validation runner, without the signing key.
+export async function withBundle(image,version,consume) {
+    const dir=mkdtempSync(join(tmpdir(),'sonora-image-'))
+    const run=(cmd,...args)=>execFileSync(cmd,args,{encoding:'utf8'}).trim()
+    let mounted=false
+    try {
+        run('/usr/bin/hdiutil','attach','-readonly','-nobrowse','-noautoopen','-mountpoint',dir,image)
+        mounted=true
+        const app=join(dir,'Sonora.app')
+        requireValue(lstatSync(app).isDirectory() && lstatSync(join(app,'Contents')).isDirectory(),'Brak aplikacji w obrazie.')
+        const value=key=>run('/usr/libexec/PlistBuddy','-c','Print :'+key,join(app,'Contents/Info.plist'))
+        requireValue(value('CFBundleIdentifier')==='pl.mederak.sonora' &&
+            value('CFBundleShortVersionString')===version && value('CFBundleVersion')===version,
+            'Nieprawidłowy identyfikator lub wersja w DMG.')
+        run('/usr/bin/codesign','--verify','--deep','--strict',app)
+        return await consume(app)
+    } finally {
+        if (mounted) run('/usr/bin/hdiutil','detach',dir)
+        rmSync(dir,{recursive:true,force:true})
+    }
+}
+
+async function prepareDelta(info,expected) {
+    const {platform,version,name,tag}=info
+    const current=await inspect(info,name,expected)
+    const previous=(await currentFeed()).feed.releases[platform]
+    const path=name+'.delta'
+    const generate=async file=>{
+        if (!previous) return
+        const from=previous.version, old=target(platform,from)
+        gh('release','download',old.tag,'--repo',repository,'--pattern',old.name,'--output',old.name)
+        const check=await fileInfo(old.name)
+        requireValue(check.size===previous.size && check.sha256===previous.sha256,'Niezgodny instalator źródłowy.')
+        const create=base=>makeDelta(platform,from,version,base,file,path)
+        return platform==='mac'?withBundle(old.name,from,create):create(old.name)
+    }
+    const delta=await (platform==='mac'?withBundle(name,version,generate):generate(name))
+    if (!delta || delta.size>=current.size) return
+    checkRecord(platform,{...current,version,notes:'Kontrola',deltas:[delta]})
+    gh('release','upload',tag,path,'--repo',repository)
+    checkAsset(draft(tag).assets,path,delta)
+    appendFileSync(process.env.GITHUB_OUTPUT,'delta='+JSON.stringify(delta)+'\n')
 }
 
 async function publicResponse(address,signal) {
@@ -182,6 +232,11 @@ async function verifyPublic(info,record,signed) {
             await delay(5000)
         }
     }
+    if (record.deltas) {
+        const delta=record.deltas.at(-1)
+        const patch=await download(info.url+'.delta',delta.size)
+        requireValue(patch.size===delta.size && patch.sha256===delta.sha256,'Błędna publiczna aktualizacja różnicowa.')
+    }
     const asset=await download(info.url,record.size)
     requireValue(asset.size===record.size && asset.sha256===record.sha256,'Publiczny instalator nie zgadza się z oryginałem.')
 }
@@ -206,12 +261,17 @@ const github={
 
 // Validation on the first runner checked the installer against this same workflow input.
 // The fresh signing runner uses GitHub metadata without opening the unpublished installer.
-export async function publish(info,expected,notes,service=github,androidCode) {
+export async function publish(info,expected,notes,service=github,androidCode,delta) {
     service.checkTag(info.tag)
     const staged=service.draft(info.tag)
-    const record=candidate(info,expected,notes,staged)
+    const record=candidate(info,expected,notes,staged,delta)
     if (info.platform==='android') record.versionCode=Number(androidCode)
     const previous=await service.currentFeed()
+    if (delta) {
+        const old=previous.feed.releases[info.platform]
+        requireValue(old?.version===delta.from,'Zmieniła się wersja źródłowa.')
+        record.deltas=[...(old.deltas??[]).slice(-4),delta]
+    }
     const updated=nextFeed(previous.feed,info.platform,record)
     const signed=service.signFeed(updated)
     service.upload(info,signed)
@@ -220,8 +280,9 @@ export async function publish(info,expected,notes,service=github,androidCode) {
     service.checkTag(info.tag)
     const pending=service.draft(info.tag)
     requireValue(pending.id===staged.id && pending.draft && !pending.prerelease && pending.target_commitish==='main' &&
-        pending.tag_name===info.tag && pending.assets.length===2,'Nieoczekiwana zawartość szkicu.')
+        pending.tag_name===info.tag && pending.assets.length===(delta?3:2),'Nieoczekiwana zawartość szkicu.')
     checkAsset(pending.assets,info.name,record)
+    if (delta) checkAsset(pending.assets,info.name+'.delta',delta)
     checkAsset(pending.assets,manifest,{size:Buffer.byteLength(signed),sha256:sha256(signed)})
     service.publish(pending.id,info,notes)
     await service.verifyPublic(info,record,signed)
@@ -248,9 +309,11 @@ async function main() {
     }
     const info={platform,version,...target(platform,version)}
     requireValue(/^[a-f0-9]{64}$/.test(expected),'Podaj SHA-256 z etapu przygotowania.')
+    if (action==='delta') return prepareDelta(info,expected)
     if (action==='collect') return collect(info,expected,notes)
     requireValue(action==='publish','Wybierz check, collect lub publish.')
-    await publish(info,expected,notes,github,process.env.ANDROID_CODE)
+    await publish(info,expected,notes,github,process.env.ANDROID_CODE,
+        process.env.DELTA?JSON.parse(process.env.DELTA):undefined)
     console.log('Pobranie i SHA-256 potwierdzone:',info.url)
 }
 

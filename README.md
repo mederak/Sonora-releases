@@ -8,6 +8,8 @@ Otwórz **Aktualizacje** w aplikacji i wybierz **Sprawdź aktualizacje**. Na And
 
 Windows 1.4.1, macOS 1.3.1 i Android 1.3.1 rozpoczynają pobieranie aktualizacji z GitHuba. Jeśli korzystasz z wcześniejszej wersji z przyciskiem **Aktualizacje**, najpierw zainstaluj przez ten przycisk wersję przejściową. Po ponownym uruchomieniu Sonory adres zmieni się automatycznie.
 
+Wersje z obsługą małych aktualizacji mogą pobrać tylko zmienione części i odtworzyć pełną wersję na urządzeniu. Rozmiar pobrania zobaczysz w oknie **Aktualizacje**. Pliki `.delta` są przeznaczone dla aplikacji. Do instalacji ręcznej pobierz pełny instalator dla swojego systemu.
+
 ## Pliki w wydaniach
 
 W [wydaniach](https://github.com/mederak/Sonora-releases/releases) szukaj pliku dla swojego systemu. Poszczególne platformy mogą mieć różne numery wersji.

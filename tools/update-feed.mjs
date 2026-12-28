@@ -37,12 +37,31 @@ export function checkRecord(platform, record) {
     if (!Number.isSafeInteger(size) || size<1 || size>2_000_000_000 ||
         typeof sha256!=='string' || !/^[a-f0-9]{64}$/.test(sha256) ||
         typeof notes!=='string' || !notes.trim() || notes.length>500 ||
-        Object.keys(record).some(key=>!['version','size','sha256','notes','versionCode'].includes(key))) {
+        Object.keys(record).some(key=>!['version','size','sha256','notes','versionCode','deltas'].includes(key))) {
         throw Error('Niepoprawne metadane aktualizacji dla ' + platform + '.')
     }
     if (Object.hasOwn(record,'versionCode') && (platform!=='android' ||
         !Number.isSafeInteger(record.versionCode) || record.versionCode<=5 || record.versionCode>2147483647)) {
         throw Error('Niepoprawny versionCode aplikacji Android.')
+    }
+    if (Object.hasOwn(record,'deltas')) {
+        const {deltas}=record
+        if (!Array.isArray(deltas) || !deltas.length || deltas.length>5) throw Error('Niepoprawna liczba aktualizacji.')
+        for (const [i,d] of deltas.entries()) {
+            target(platform,d.from)
+            target(platform,d.version)
+            if (!newer(d.version,d.from) || (i && d.from!==deltas[i-1].version) ||
+                Object.keys(d).some(k=>!['from','version','size','sha256','expanded','output'].includes(k)) ||
+                ![d.size,d.expanded].every(n=>Number.isSafeInteger(n) && n>0 && n<=2_000_000_000) ||
+                ![d.sha256,d.output].every(h=>typeof h==='string' && /^[a-f0-9]{64}$/.test(h))) {
+                throw Error('Niepoprawne metadane aktualizacji różnicowej.')
+            }
+        }
+        const last=deltas.at(-1)
+        if (last.version!==version || last.size>=size ||
+            (platform!=='mac' && (last.output!==sha256 || last.expanded!==size))) {
+            throw Error('Aktualizacja różnicowa nie odpowiada instalatorowi.')
+        }
     }
 }
 
