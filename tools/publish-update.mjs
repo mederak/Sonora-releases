@@ -219,7 +219,7 @@ async function currentFeed() {
         requireValue(!previous.draft && !previous.prerelease,'Wycofane wydanie '+tag+'.')
         checkAsset(previous.assets,name,record)
     }
-    return {id:latest.id,digest:result.sha256,feed,tag:latest.tag_name}
+    return {id:latest.id,digest:result.sha256,feed,tag:latest.tag_name,signed:result.text}
 }
 
 // Only retry reads. A valid previous list can still be cached at the exact URL used by clients.
@@ -262,6 +262,23 @@ export async function verifyPublic(info,record,signed,previousDigest,clock) {
     requireValue(asset.size===record.size && asset.sha256===record.sha256,'Publiczny instalator nie zgadza się z oryginałem.')
     console.log('Potwierdzono pliki wydania',info.tag,'Sprawdzam adres Latest używany przez aplikację.')
     await waitForFeed(feedUrl,digest,previousDigest,clock)
+}
+
+// Recheck the existing public release without a draft, signing key or write operation.
+export async function checkLatest(latest,full) {
+    if (!full) {
+        const url='https://github.com/'+repository+'/releases/download/'+latest.tag+'/'+manifest
+        return waitForFeed(url,latest.digest)
+    }
+    for (const [platform,record] of Object.entries(latest.feed.releases)) {
+        const info=target(platform,record.version)
+        if (info.tag!==latest.tag) continue
+        await verifyPublic(info,record,latest.signed)
+        console.log('Potwierdzono pobranie',info.tag,'i SHA-256 instalatora',record.sha256)
+        if (record.deltas) console.log('SHA-256 paczki zmian',record.deltas.at(-1).sha256)
+        return
+    }
+    throw Error('Brak instalatora dla tagu Latest w podpisanej liście.')
 }
 
 const github={
@@ -330,9 +347,7 @@ async function main() {
         const refs=api('/git/matching-refs/tags/start-aktualizacji')
         requireValue(refs.some(r=>r.ref==='refs/tags/start-aktualizacji'),'Brak tagu startowego.')
         requireValue(releases().some(r=>r.tag_name==='start-aktualizacji' && !r.draft),'Brak wydania startowego.')
-        const latest=await currentFeed()
-        const url='https://github.com/'+repository+'/releases/download/'+latest.tag+'/'+manifest
-        await waitForFeed(url,latest.digest)
+        await checkLatest(await currentFeed(),process.env.VERIFY_DOWNLOAD==='true')
         console.log('Repozytorium i tag startowy są dostępne. Podpisane listy z Latest i z wydania są zgodne.')
         return
     }
