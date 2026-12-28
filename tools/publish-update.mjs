@@ -3,13 +3,14 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, lstatSync, closeSync, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { checkRecord, feedUrl, fileInfo, manifest, nextFeed, readFeed,
     repository, repositoryId, signFeed, signingKey, target } from './update-feed.mjs'
 
 import { makeDelta } from './delta.mjs'
+import { makeMacUpload, restoreMacUpload } from './mac-upload.mjs'
 
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex')
 
@@ -87,16 +88,48 @@ export async function inspect(buildInfo,path,expected) {
     return info
 }
 
-export async function stage(info) {
+async function baseImage(previous,folder,cache) {
+    const old=target('mac',previous.version)
+    const cached=cache && join(cache,old.name)
+    const path=cached && lstatSync(cached,{throwIfNoEntry:false})?cached:join(folder,old.name)
+    if (!lstatSync(path,{throwIfNoEntry:false})) {
+        gh('release','download',old.tag,'--repo',repository,'--pattern',old.name,'--output',path)
+    }
+    const actual=await fileInfo(path)
+    requireValue(actual.size===previous.size && actual.sha256===previous.sha256,'Niezgodny źródłowy DMG '+old.name)
+    return path
+}
+
+function transport(previous,version,sha256) {
+    return {from:previous.version,base:previous.sha256,version,sha256}
+}
+
+export async function stage(info,{full=false}={}) {
     const {path,tag,name,platform,version}=info
     const digest=await inspect(info,path)
     requireValue(checkRepo().permissions?.push===true,'Brak prawa zapisu do '+repository+'.')
-    nextFeed((await currentFeed()).feed,platform,{version,...digest,notes:'Kontrola'})
+    const {feed}=await currentFeed()
+    nextFeed(feed,platform,{version,...digest,notes:'Kontrola'})
     checkTag(tag)
     requireValue(!releases().some(r=>r.tag_name===tag),'Istnieje już szkic lub wydanie '+tag+'.')
-    gh('release','create',tag,path,'--repo',repository,'--draft','--target','main','--title',tag,
-        '--notes','Instalator do weryfikacji przez GitHub Actions. Pozostaw jako szkic.')
-    checkAsset(draft(tag).assets,name,digest)
+    const create=(file,check)=>{
+        gh('release','create',tag,file,'--repo',repository,'--draft','--target','main','--title',tag,
+            '--notes','Pliki do weryfikacji przez GitHub Actions. Pozostaw jako szkic.')
+        checkAsset(draft(tag).assets,basename(file),check)
+    }
+    if (platform==='mac' && !full) {
+        const previous=feed.releases.mac
+        requireValue(previous,'Brak poprzedniego DMG. Użyj release:stage -- mac --full.')
+        const dir=mkdtempSync(join(tmpdir(),'sonora-stage-'))
+        try {
+            const base=await baseImage(previous,dir,dirname(path))
+            const patch=join(dir,name+'.upload')
+            const delta=await makeMacUpload(base,path,patch,transport(previous,version,digest.sha256))
+            requireValue(delta.size<digest.size,'Różnica nie jest mniejsza. Użyj release:stage -- mac --full.')
+            console.log('Wysyłam różnicę DMG',delta.size,'bajtów zamiast',digest.size)
+            create(patch,delta)
+        } finally { rmSync(dir,{recursive:true,force:true}) }
+    } else create(path,digest)
     console.log('Szkic gotowy:',tag,'\nSystem:',platform,'\nWersja:',version,'\nSHA-256:',digest.sha256)
     console.log('Wybierz tryb publish w https://github.com/'+repository+'/actions/workflows/publish-update.yml')
 }
@@ -115,11 +148,41 @@ export function candidate(info,expected,notes,release,delta) {
     return record
 }
 
-async function collect(info,expected,notes) {
+export async function collect(info,expected,notes) {
     const {tag,name}=info
     checkTag(tag)
-    const record=candidate(info,expected,notes,draft(tag))
-    nextFeed((await currentFeed()).feed,info.platform,record)
+    const staged=draft(tag)
+    const {feed}=await currentFeed()
+    const patch=name+'.upload'
+    if (info.platform==='mac' && staged.assets.some(a=>a.name===patch)) {
+        const [asset]=staged.assets
+        requireValue(staged.assets.length===1 && !staged.prerelease && Number.isSafeInteger(asset.id) &&
+            asset.size>0 && asset.size<=2_000_000_000 && feed.releases.mac,'Nieprawidłowy szkic różnicowy.')
+        const previous=feed.releases.mac
+        gh('release','download',tag,'--repo',repository,'--pattern',patch,'--output',patch)
+        const digest=await fileInfo(patch)
+        checkAsset(staged.assets,patch,digest)
+        const base=await baseImage(previous,'.')
+        await restoreMacUpload(base,patch,name,transport(previous,info.version,expected))
+        const image=await inspect(info,name,expected)
+        nextFeed(feed,'mac',{version:info.version,...image,notes})
+        await withBundle(name,info.version,()=>{})
+        const pending=draft(tag)
+        requireValue(pending.id===staged.id && pending.assets.length===1 && pending.assets[0].id===asset.id,
+            'Szkic zmienił się podczas odtwarzania DMG.')
+        checkAsset(pending.assets,patch,digest)
+        gh('release','upload',tag,name,'--repo',repository)
+        const ready=draft(tag)
+        requireValue(ready.id===staged.id && ready.assets.length===2 &&
+            ready.assets.some(a=>a.name===patch && a.id===asset.id),'Zmieniono szkic DMG.')
+        checkAsset(ready.assets,name,image)
+        gh('api','repos/'+repository+'/releases/assets/'+asset.id,'--method','DELETE')
+        candidate(info,expected,notes,draft(tag))
+        console.log('Odtworzono DMG ze szkicu i sprawdzono SHA-256',expected)
+        return
+    }
+    const record=candidate(info,expected,notes,staged)
+    nextFeed(feed,info.platform,record)
     gh('release','download',tag,'--repo',repository,'--pattern',name,'--output',name)
     const artifact=await inspect(info,name,expected)
     requireValue(artifact.size===record.size,'Niepoprawny rozmiar pobranego pliku.')
@@ -155,9 +218,12 @@ async function prepareDelta(info,expected) {
     const generate=async file=>{
         if (!previous) return
         const from=previous.version, old=target(platform,from)
-        gh('release','download',old.tag,'--repo',repository,'--pattern',old.name,'--output',old.name)
-        const check=await fileInfo(old.name)
-        requireValue(check.size===previous.size && check.sha256===previous.sha256,'Niezgodny instalator źródłowy.')
+        if (platform==='mac') await baseImage(previous,'.')
+        else {
+            gh('release','download',old.tag,'--repo',repository,'--pattern',old.name,'--output',old.name)
+            const check=await fileInfo(old.name)
+            requireValue(check.size===previous.size && check.sha256===previous.sha256,'Niezgodny instalator źródłowy.')
+        }
         const create=base=>makeDelta(platform,from,version,base,file,path)
         return platform==='mac'?withBundle(old.name,from,create):create(old.name)
     }
@@ -332,11 +398,36 @@ export async function publish(info,expected,notes,service=github,androidCode,del
     }
 }
 
+// Exercise the transport on two already public images, with no draft or release credentials.
+async function rehearseMac() {
+    const current=readFeed((await download(feedUrl,32768,true)).text).releases.mac
+    const from=current.deltas?.at(-1)?.from
+    requireValue(from,'Do próby potrzeba poprzedniego wydania macOS.')
+    const old=target('mac',from)
+    const previous=readFeed((await download(new URL(manifest,old.url),32768,true)).text).releases.mac
+    requireValue(previous.version===from,'Niezgodna lista poprzedniej wersji.')
+    const dir=mkdtempSync(join(tmpdir(),'sonora-rehearse-'))
+    try {
+        const base=await baseImage(previous,dir)
+        const image=await baseImage(current,dir)
+        const patch=image+'.upload'
+        const meta=transport(previous,current.version,current.sha256)
+        const delta=await makeMacUpload(base,image,patch,meta)
+        requireValue(delta.size<current.size,'Różnica nie zmniejsza transferu.')
+        console.log('Próba DMG',from,current.version,'Bajty różnicy',delta.size,'Bajty DMG',current.size)
+        const restored=join(dir,'restored.dmg')
+        await restoreMacUpload(base,patch,restored,meta)
+        await withBundle(restored,current.version,()=>{})
+        console.log('Odtworzono DMG i sprawdzono podpis aplikacji oraz SHA-256',current.sha256)
+    } finally { rmSync(dir,{recursive:true,force:true}) }
+}
+
 async function main() {
     const [action]=process.argv.slice(2)
     const {PLATFORM:platform,VERSION:version,EXPECTED_SHA256:expected,NOTES:notes}=process.env
     requireValue(process.env.GITHUB_REPOSITORY===repository && process.env.GITHUB_REF==='refs/heads/main' &&
         process.env.GITHUB_EVENT_NAME==='workflow_dispatch','Wymagane ręczne uruchomienie na gałęzi main.')
+    if (action==='rehearse-mac') return rehearseMac()
     if (action==='check') {
         signingKey()
         console.log('Klucz listy pasuje do klucza publicznego. Nie podpisano ani nie opublikowano plików.')

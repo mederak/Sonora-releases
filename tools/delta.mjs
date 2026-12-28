@@ -34,7 +34,7 @@ async function chunks(file,visit) {
     return hash.digest('hex')
 }
 
-async function plan(base,file,n) {
+export async function plan(base,file,n) {
     if (n<16384) {
         const h=sha(readFileSync(file))
         return {n,h,ops:n?[[base && lstatSync(base).size===n && sha(readFileSync(base))===h?0:-1,n]]:[]}
@@ -66,7 +66,7 @@ async function inventory(base,folder,files,p='Contents') {
     } else throw Error('Nieobsługiwany typ pliku')
 }
 
-async function* payload(header,files,folder) {
+export async function* payload(header,files,folder) {
     const size=Buffer.alloc(4)
     size.writeUInt32BE(header.length)
     yield size

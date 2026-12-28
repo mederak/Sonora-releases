@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check sprawdza konfigurację. publish publikuje przygotowane wydanie."
+        description: "check sprawdza konfigurację. rehearse-mac testuje odbudowę DMG. Tylko publish publikuje."
         required: true
         default: check
         type: choice
-        options: [check, publish]
+        options: [check, rehearse-mac, publish]
       verify_download:
         description: "W trybie check pobierz też instalator i ewentualną paczkę zmian z wydania Latest."
         type: boolean
@@ -42,6 +42,26 @@ env:
   NOTES: ${{ inputs.notes }}
 
 jobs:
+  rehearse-mac:
+    name: Próbne odtworzenie DMG bez publikacji
+    if: github.repository == 'mederak/Sonora-releases' && github.ref == 'refs/heads/main' && inputs.mode == 'rehearse-mac'
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Porównaj dwa publiczne obrazy i sprawdź odtworzony DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/publish-update.mjs rehearse-mac
+
   validate:
     name: Sprawdzenie kanału i instalatora
     if: >-
