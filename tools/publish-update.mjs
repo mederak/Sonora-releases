@@ -181,16 +181,18 @@ async function publicResponse(address,signal) {
         if (response.status===200) return response
         await response.body?.cancel()
         const location=response.headers.get('location')
-        requireValue(location && [301,302,303,307,308].includes(response.status),
-            'Pobieranie bez logowania nie powiodło się (HTTP '+response.status+').')
+        if (!location || ![301,302,303,307,308].includes(response.status)) {
+            throw Object.assign(Error('Pobieranie bez logowania nie powiodło się (HTTP '+response.status+').'),
+                {status:response.status})
+        }
         url=new URL(location,url)
     }
     throw Error('Zbyt wiele przekierowań pobierania.')
 }
 
-export async function download(url,maxSize,manifestOnly=false) {
+export async function download(url,maxSize,manifestOnly=false,timeout=manifestOnly?30_000:900_000) {
     // No GitHub token is sent on the public readback. Stream the installer even on small runners.
-    const response=await publicResponse(url,AbortSignal.timeout(manifestOnly?30_000:900_000))
+    const response=await publicResponse(url,AbortSignal.timeout(timeout))
     requireValue(!/^(text\/html|application\/xhtml)/i.test(response.headers.get('content-type')||''),
         'GitHub zwrócił stronę HTML zamiast pliku.')
     const hash=createHash('sha256'), chunks=[]
@@ -217,21 +219,40 @@ async function currentFeed() {
         requireValue(!previous.draft && !previous.prerelease,'Wycofane wydanie '+tag+'.')
         checkAsset(previous.assets,name,record)
     }
-    return {id:latest.id,digest:result.sha256,feed}
+    return {id:latest.id,digest:result.sha256,feed,tag:latest.tag_name}
 }
 
-async function verifyPublic(info,record,signed) {
-    for (let attempt=0;;attempt++) {
+// Only retry reads. A valid previous list can still be cached at the exact URL used by clients.
+async function waitForFeed(url,expected,previous,{now=Date.now,sleep=delay}={}) {
+    const deadline=now()+300_000
+    const label=url===feedUrl?'Latest':'adresu wydania'
+    let reason
+    for (let budget=deadline-now();budget>0;budget=deadline-now()) {
+        let result
         try {
-            const result=await download(feedUrl,32768,true)
-            requireValue(result.text===signed,'GitHub nie zwraca jeszcze nowej listy wydań.')
-            readFeed(result.text)
-            break
+            result=await download(url,32768,true,Math.min(30_000,budget))
         } catch (error) {
-            if (attempt===4) throw error
-            await delay(5000)
+            if (![404,408,429,500,502,503,504].includes(error.status) &&
+                error.name!=='TimeoutError' && !(error instanceof TypeError && error.cause)) throw error
+            reason=error.message
         }
+        if (result) {
+            readFeed(result.text)
+            if (result.sha256===expected) return
+            requireValue(result.sha256===previous,'Nieoczekiwana podpisana lista z '+label+'.')
+            reason='GitHub nadal zwraca poprzednią listę.'
+        }
+        const remaining=deadline-now()
+        if (remaining<=0) break
+        console.log('Czekam na listę z '+label+'.',reason)
+        await sleep(Math.min(10_000,remaining))
     }
+    throw Error('Po 5 minutach nie potwierdzono listy z '+label+'. '+reason)
+}
+
+export async function verifyPublic(info,record,signed,previousDigest,clock) {
+    const digest=sha256(signed)
+    await waitForFeed(new URL(manifest,info.url).href,digest,undefined,clock)
     if (record.deltas) {
         const delta=record.deltas.at(-1)
         const patch=await download(info.url+'.delta',delta.size)
@@ -239,6 +260,8 @@ async function verifyPublic(info,record,signed) {
     }
     const asset=await download(info.url,record.size)
     requireValue(asset.size===record.size && asset.sha256===record.sha256,'Publiczny instalator nie zgadza się z oryginałem.')
+    console.log('Potwierdzono pliki wydania',info.tag,'Sprawdzam adres Latest używany przez aplikację.')
+    await waitForFeed(feedUrl,digest,previousDigest,clock)
 }
 
 const github={
@@ -285,7 +308,11 @@ export async function publish(info,expected,notes,service=github,androidCode,del
     if (delta) checkAsset(pending.assets,info.name+'.delta',delta)
     checkAsset(pending.assets,manifest,{size:Buffer.byteLength(signed),sha256:sha256(signed)})
     service.publish(pending.id,info,notes)
-    await service.verifyPublic(info,record,signed)
+    try {
+        await service.verifyPublic(info,record,signed,previous.digest)
+    } catch (error) {
+        throw Error('Wydanie '+info.tag+' jest już publiczne. Nie ponawiaj publikacji. Błąd kontroli pobierania. '+error.message)
+    }
 }
 
 async function main() {
@@ -303,8 +330,10 @@ async function main() {
         const refs=api('/git/matching-refs/tags/start-aktualizacji')
         requireValue(refs.some(r=>r.ref==='refs/tags/start-aktualizacji'),'Brak tagu startowego.')
         requireValue(releases().some(r=>r.tag_name==='start-aktualizacji' && !r.draft),'Brak wydania startowego.')
-        await currentFeed()
-        console.log('Repozytorium i tag startowy są dostępne. Podpis publicznej listy poprawny.')
+        const latest=await currentFeed()
+        const url='https://github.com/'+repository+'/releases/download/'+latest.tag+'/'+manifest
+        await waitForFeed(url,latest.digest)
+        console.log('Repozytorium i tag startowy są dostępne. Podpisane listy z Latest i z wydania są zgodne.')
         return
     }
     const info={platform,version,...target(platform,version)}
